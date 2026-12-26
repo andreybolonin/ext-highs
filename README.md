@@ -33,11 +33,10 @@ The solver runs synchronously on one thread. The optional time limit is a positi
 
 Install PHP development tools, pkg-config and a shared HiGHS library with its headers and highs.pc. The build checks for HiGHS 1.10 or later. Tests use 1.16.1. On macOS run `brew install highs pkgconf`. For a custom prefix, add its lib/pkgconfig directory to PKG_CONFIG_PATH. Check with `pkg-config --modversion highs`.
 
-PIE can use the Git repository directly before Packagist registration.
+Install the release from [Packagist](https://packagist.org/packages/andreybolonin/ext-highs) with PIE.
 
 ```sh
-pie repository:add vcs https://github.com/andreybolonin/ext-highs
-pie install andreybolonin/ext-highs:dev-main
+pie install andreybolonin/ext-highs
 php --ri highs
 ```
 

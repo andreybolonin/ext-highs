@@ -33,5 +33,5 @@ jobs:
           phpize
           ./configure
           make -j 2
-          NO_INTERACTION=1 REPORT_EXIT_STATUS=1 make test TESTS=tests
+          NO_INTERACTION=1 REPORT_EXIT_STATUS=1 make test TESTS="--show-diff tests"
           php -n -d extension="$PWD/modules/highs.so" examples/allocate.php
