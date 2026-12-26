@@ -1,0 +1,12 @@
+{
+    "name": "andreybolonin/ext-highs",
+    "description": "Binary resource allocation for PHP using the HiGHS C API",
+    "type": "php-ext",
+    "license": "MIT",
+    "require": {
+        "php": ">=8.4"
+    },
+    "php-ext": {
+        "extension-name": "highs"
+    }
+}

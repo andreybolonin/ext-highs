@@ -1,0 +1,37 @@
+name: Test
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  allocation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.4', '8.5', '8.6']
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # v2
+        with:
+          php-version: ${{ matrix.php }}
+          coverage: none
+          tools: composer
+      - run: composer validate --strict
+      - name: Build HiGHS 1.16.1
+        run: |
+          git clone --depth 1 --branch v1.16.1 https://github.com/ERGO-Code/HiGHS.git "$RUNNER_TEMP/highs"
+          cd "$RUNNER_TEMP/highs"
+          test "$(git rev-parse HEAD)" = ae2dc9ee986af5687dc9c0bf2759f3d5e8b558da
+          cmake -S . -B out -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_SHARED_LIBS=ON -DBUILD_TESTING=OFF -DBUILD_EXAMPLES=OFF
+          cmake --build out -j 2
+          sudo cmake --install out
+          sudo ldconfig
+      - name: Build and test the extension
+        run: |
+          phpize
+          ./configure
+          make -j 2
+          NO_INTERACTION=1 REPORT_EXIT_STATUS=1 make test TESTS=tests
+          php -n -d extension="$PWD/modules/highs.so" examples/allocate.php
