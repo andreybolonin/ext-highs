@@ -180,7 +180,15 @@ PHP_FUNCTION(highs_allocate)
     add_assoc_zval(return_value, "selected", &selected);
 
 cleanup:
-    if (h) Highs_destroy(h);
+    if (h) {
+        Highs_destroy(h);
+        /* The thread scheduler outlives the model. Release it before PHP unloads the library. */
+#ifdef HAVE_HIGHS_THREAD_SCHEDULER
+        Highs_resetThreadScheduler(1);
+#else
+        Highs_resetGlobalScheduler(1);
+#endif
+    }
     efree(cost);
     efree(lower);
     efree(upper);
