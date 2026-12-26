@@ -8,6 +8,11 @@ if test "$PHP_HIGHS" != "no"; then
   ])
   PHP_EVAL_INCLINE([$HIGHS_CFLAGS])
   PHP_EVAL_LIBLINE([$HIGHS_LIBS], [HIGHS_SHARED_LIBADD])
+  dnl Linux can run C++ thread-local destructors after PHP dlcloses its modules.
+  dnl Keep the module and its HiGHS dependency mapped until process exit.
+  AS_CASE([$host_os], [linux*], [
+    HIGHS_SHARED_LIBADD="$HIGHS_SHARED_LIBADD -Wl,-z,nodelete"
+  ])
   PHP_SUBST([HIGHS_SHARED_LIBADD])
   PHP_NEW_EXTENSION([highs], [highs.c], [$ext_shared])
 fi
