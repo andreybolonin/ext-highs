@@ -284,56 +284,69 @@ static void diagnostics(zval *result, void *h, const linear_model *a, HighsInt s
     add_assoc_zval(result, "diagnostics", &info);
 }
 
-PHP_FUNCTION(highs_solve)
-{
-    HashTable *objective, *variables, *constraints, *warm = NULL;
-    zend_string *direction = NULL;
-    double seconds = 1.0, gap = 0;
-    bool metrics = false, diagnose = false;
-    ZEND_PARSE_PARAMETERS_START(3, 9)
-        Z_PARAM_ARRAY_HT(objective)
-        Z_PARAM_ARRAY_HT(variables)
-        Z_PARAM_ARRAY_HT(constraints)
-        Z_PARAM_OPTIONAL
-        Z_PARAM_STR(direction)
-        Z_PARAM_DOUBLE(seconds)
-        Z_PARAM_ARRAY_HT_OR_NULL(warm)
-        Z_PARAM_DOUBLE(gap)
-        Z_PARAM_BOOL(metrics)
-        Z_PARAM_BOOL(diagnose)
-    ZEND_PARSE_PARAMETERS_END();
+typedef struct {
+    linear_model data;
+    void *handle;
+    double seconds, gap;
+    HighsInt sense;
+} solver_model;
 
+static void discard_solver(solver_model *model)
+{
+    php_highs_destroy(model->handle);
+    model->handle = NULL;
+}
+
+static void release_model(solver_model *model)
+{
+    discard_solver(model);
+    linear_model *a = &model->data;
+    if (a->index) efree(a->index);
+    if (a->coef) efree(a->coef);
+    if (a->start) efree(a->start);
+    if (a->row_lower) efree(a->row_lower);
+    if (a->row_upper) efree(a->row_upper);
+    if (a->cost) efree(a->cost);
+    if (a->lower) efree(a->lower);
+    if (a->upper) efree(a->upper);
+    if (a->type) efree(a->type);
+    memset(model, 0, sizeof(*model));
+}
+
+static bool init_model(solver_model *model, HashTable *objective, HashTable *variables,
+                       HashTable *constraints, zend_string *direction, double seconds,
+                       double gap, int gap_arg)
+{
     uint32_t n = zend_hash_num_elements(objective), m = zend_hash_num_elements(constraints);
     if (!n || n >= INT_MAX || !zend_array_is_list(objective)) {
         zend_argument_value_error(1, "must be a non-empty list of objective coefficients");
-        RETURN_THROWS();
+        return false;
     }
     if (!zend_array_is_list(variables) || zend_hash_num_elements(variables) != n) {
         zend_argument_value_error(2, "must list one variable per objective coefficient");
-        RETURN_THROWS();
+        return false;
     }
     if (m >= INT_MAX || !zend_array_is_list(constraints)) {
         zend_argument_value_error(3, "must be a list of constraints");
-        RETURN_THROWS();
+        return false;
     }
     bool maximize = !direction || zend_string_equals_literal(direction, "max");
     if (!maximize && !zend_string_equals_literal(direction, "min")) {
         zend_argument_value_error(4, "must be 'min' or 'max'");
-        RETURN_THROWS();
+        return false;
     }
     if (!isfinite(seconds) || seconds <= 0) {
         zend_argument_value_error(5, "must be finite and positive");
-        RETURN_THROWS();
-    }
-    if (warm && (!zend_array_is_list(warm) || zend_hash_num_elements(warm) != n)) {
-        zend_argument_value_error(6, "must list one value per variable");
-        RETURN_THROWS();
+        return false;
     }
     if (!isfinite(gap) || gap < 0 || gap > 1) {
-        zend_argument_value_error(7, "must be a finite fraction between 0 and 1");
-        RETURN_THROWS();
+        zend_argument_value_error(gap_arg, "must be a finite fraction between 0 and 1");
+        return false;
     }
 
+    model->sense = maximize ? kHighsObjSenseMaximize : kHighsObjSenseMinimize;
+    model->seconds = seconds;
+    model->gap = gap;
     linear_model a = {.n = n, .m = m};
     a.cost = safe_emalloc(n, sizeof(double), 0);
     a.lower = safe_emalloc(n, sizeof(double), 0);
@@ -342,35 +355,63 @@ PHP_FUNCTION(highs_solve)
     a.row_lower = safe_emalloc(m + 1, sizeof(double), 0);
     a.row_upper = safe_emalloc(m + 1, sizeof(double), 0);
     a.start = safe_emalloc(m + 1, sizeof(HighsInt), 0);
-    void *h = NULL;
+    model->data = a;
+    return columns(&model->data, objective, variables) && rows(&model->data, constraints);
+}
+
+/* Retain the matrix and any reusable LP basis across solves. */
+static bool load_model(solver_model *model)
+{
+    if (model->handle) return true;
+    linear_model a = model->data;
+    HighsInt n = a.n, m = a.m, sense = model->sense;
+    void *h = php_highs_create(model->seconds, model->gap);
+    if (!h) return false;
+    HighsInt rc = a.mip
+        ? Highs_passMip(h, n, m, a.nnz, kHighsMatrixFormatRowwise, sense, 0,
+                        a.cost, a.lower, a.upper, a.row_lower, a.row_upper, a.start, a.index, a.coef, a.type)
+        : Highs_passLp(h, n, m, a.nnz, kHighsMatrixFormatRowwise, sense, 0,
+                       a.cost, a.lower, a.upper, a.row_lower, a.row_upper, a.start, a.index, a.coef);
+    if (rc != kHighsStatusOk) {
+        php_highs_destroy(h);
+        return false;
+    }
+    model->handle = h;
+    return true;
+}
+
+static void solve_model(solver_model *model, HashTable *warm, int warm_arg,
+                        bool metrics, bool diagnose, zval *return_value)
+{
+    linear_model *a = &model->data;
+    HighsInt n = a->n, sense = model->sense;
+    bool maximize = sense == kHighsObjSenseMaximize;
+    double gap = model->gap;
+    void *h = model->handle;
+    if (warm && (!zend_array_is_list(warm) || zend_hash_num_elements(warm) != (uint32_t) n)) {
+        zend_argument_value_error(warm_arg, "must list one value per variable");
+        return;
+    }
     double *seed = NULL, *x = ecalloc(n, sizeof(double));
     double seed_score = 0, score = 0;
-    if (!columns(&a, objective, variables) || !rows(&a, constraints)) goto cleanup;
     if (warm) {
         seed = safe_emalloc(n, sizeof(double), 0);
         HighsInt i = 0;
         zval *v;
         ZEND_HASH_FOREACH_VAL(warm, v) {
             if (!number(v, &seed[i++])) {
-                zend_argument_value_error(6, "invalid numeric value in warm start");
+                zend_argument_value_error(warm_arg, "invalid numeric value in warm start");
                 goto cleanup;
             }
         } ZEND_HASH_FOREACH_END();
-        if (!verify(&a, seed, &seed_score, true)) {
-            zend_argument_value_error(6, "violates bounds, integrality or constraints");
+        if (!verify(a, seed, &seed_score, true)) {
+            zend_argument_value_error(warm_arg, "violates bounds, integrality or constraints");
             goto cleanup;
         }
     }
 
-    HighsInt sense = maximize ? kHighsObjSenseMaximize : kHighsObjSenseMinimize;
-    h = php_highs_create(seconds, gap);
-    if (!h) goto error;
-    HighsInt rc = a.mip
-        ? Highs_passMip(h, n, m, a.nnz, kHighsMatrixFormatRowwise, sense, 0,
-                        a.cost, a.lower, a.upper, a.row_lower, a.row_upper, a.start, a.index, a.coef, a.type)
-        : Highs_passLp(h, n, m, a.nnz, kHighsMatrixFormatRowwise, sense, 0,
-                       a.cost, a.lower, a.upper, a.row_lower, a.row_upper, a.start, a.index, a.coef);
-    if (rc != kHighsStatusOk ||
+    /* HiGHS measures time cumulatively on a reused handle. */
+    if (Highs_zeroAllClocks(h) != kHighsStatusOk ||
         (seed && Highs_setSolution(h, seed, NULL, NULL, NULL) != kHighsStatusOk) ||
         Highs_run(h) == kHighsStatusError) goto error;
 
@@ -391,7 +432,7 @@ PHP_FUNCTION(highs_solve)
         HighsInt primal;
         if (Highs_getIntInfoValue(h, "primal_solution_status", &primal)) goto error;
         feasible = primal == kHighsSolutionStatusFeasible;
-        if (feasible && (Highs_getSolution(h, x, NULL, NULL, NULL) || !verify(&a, x, &score, false))) {
+        if (feasible && (Highs_getSolution(h, x, NULL, NULL, NULL) || !verify(a, x, &score, false))) {
             zend_throw_error(NULL, "Could not verify the HiGHS solution");
             goto cleanup;
         }
@@ -412,8 +453,8 @@ PHP_FUNCTION(highs_solve)
     array_init_size(&values, feasible ? n : 0);
     if (feasible) {
         add_assoc_double(return_value, "objective", score);
-        for (HighsInt i = 0; i < a.n; ++i) {
-            if (a.type[i] == kHighsVarTypeInteger && x[i] >= ZEND_LONG_MIN && x[i] <= (double) ZEND_LONG_MAX) {
+        for (HighsInt i = 0; i < a->n; ++i) {
+            if (a->type[i] == kHighsVarTypeInteger && x[i] >= ZEND_LONG_MIN && x[i] <= (double) ZEND_LONG_MAX) {
                 add_next_index_long(&values, (zend_long) x[i]);
             } else {
                 add_next_index_double(&values, x[i]);
@@ -423,23 +464,220 @@ PHP_FUNCTION(highs_solve)
         add_assoc_null(return_value, "objective");
     }
     add_assoc_zval(return_value, "values", &values);
-    if (metrics) php_highs_metrics(return_value, h, status, sense, a.mip, feasible, score, fallback);
-    if (diagnose) diagnostics(return_value, h, &a, status, feasible ? x : NULL, fallback);
+    if (metrics) php_highs_metrics(return_value, h, status, sense, a->mip, feasible, score, fallback);
+    if (diagnose) {
+        diagnostics(return_value, h, a, status, feasible ? x : NULL, fallback);
+        /* IIS may replace a MIP with its LP relaxation and change solver options. */
+        if (status == kHighsModelStatusInfeasible) discard_solver(model);
+    }
     goto cleanup;
 
 error:
     zend_throw_error(NULL, "HiGHS could not solve this model");
 cleanup:
-    php_highs_destroy(h);
     if (seed) efree(seed);
-    if (a.index) efree(a.index);
-    if (a.coef) efree(a.coef);
     efree(x);
-    efree(a.start);
-    efree(a.row_lower);
-    efree(a.row_upper);
-    efree(a.cost);
-    efree(a.lower);
-    efree(a.upper);
-    efree(a.type);
+}
+
+PHP_FUNCTION(highs_solve)
+{
+    HashTable *objective, *variables, *constraints, *warm = NULL;
+    zend_string *direction = NULL;
+    double seconds = 1.0, gap = 0;
+    bool metrics = false, diagnose = false;
+    ZEND_PARSE_PARAMETERS_START(3, 9)
+        Z_PARAM_ARRAY_HT(objective)
+        Z_PARAM_ARRAY_HT(variables)
+        Z_PARAM_ARRAY_HT(constraints)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_STR(direction)
+        Z_PARAM_DOUBLE(seconds)
+        Z_PARAM_ARRAY_HT_OR_NULL(warm)
+        Z_PARAM_DOUBLE(gap)
+        Z_PARAM_BOOL(metrics)
+        Z_PARAM_BOOL(diagnose)
+    ZEND_PARSE_PARAMETERS_END();
+
+    solver_model model = {0};
+    if (init_model(&model, objective, variables, constraints, direction, seconds, gap, 7)) {
+        if (!load_model(&model)) zend_throw_error(NULL, "HiGHS could not load this model");
+        else solve_model(&model, warm, 6, metrics, diagnose, return_value);
+    }
+    release_model(&model);
+}
+
+typedef struct {
+    solver_model model;
+    zend_object std;
+} model_object;
+
+static zend_object_handlers model_handlers;
+
+static inline solver_model *get_model(zend_object *obj)
+{
+    return &((model_object *) ((char *) obj - offsetof(model_object, std)))->model;
+}
+
+static zend_object *model_create(zend_class_entry *ce)
+{
+    model_object *obj = zend_object_alloc(sizeof(*obj), ce);
+    zend_object_std_init(&obj->std, ce);
+    object_properties_init(&obj->std, ce);
+    obj->std.handlers = &model_handlers;
+    return &obj->std;
+}
+
+static void model_free(zend_object *obj)
+{
+    release_model(get_model(obj));
+    zend_object_std_dtor(obj);
+}
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_model_construct, 0, 0, 3)
+    ZEND_ARG_TYPE_INFO(0, objective, IS_ARRAY, 0)
+    ZEND_ARG_TYPE_INFO(0, variables, IS_ARRAY, 0)
+    ZEND_ARG_TYPE_INFO(0, constraints, IS_ARRAY, 0)
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, sense, IS_STRING, 0, "\"max\"")
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, timeLimit, IS_DOUBLE, 0, "1.0")
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, mipRelGap, IS_DOUBLE, 0, "0.0")
+ZEND_END_ARG_INFO()
+
+PHP_METHOD(Highs_Model, __construct)
+{
+    HashTable *objective, *variables, *constraints;
+    zend_string *direction = NULL;
+    double seconds = 1.0, gap = 0;
+    ZEND_PARSE_PARAMETERS_START(3, 6)
+        Z_PARAM_ARRAY_HT(objective)
+        Z_PARAM_ARRAY_HT(variables)
+        Z_PARAM_ARRAY_HT(constraints)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_STR(direction)
+        Z_PARAM_DOUBLE(seconds)
+        Z_PARAM_DOUBLE(gap)
+    ZEND_PARSE_PARAMETERS_END();
+
+    solver_model *model = get_model(Z_OBJ_P(ZEND_THIS));
+    if (model->data.cost) {
+        zend_throw_error(NULL, "Model already initialized");
+        RETURN_THROWS();
+    }
+    if (!init_model(model, objective, variables, constraints, direction, seconds, gap, 6)) {
+        release_model(model);
+        RETURN_THROWS();
+    }
+}
+
+/* Overrides are absolute and scoped to one solve. Save only touched entries. */
+typedef struct {
+    HighsInt index;
+    bool row;
+    double value, original;
+} override_entry;
+
+static bool read_overrides(override_entry *changes, HashTable *input, bool row, HighsInt limit)
+{
+    if (!input) return true;
+    zend_ulong index;
+    zend_string *key;
+    zval *v;
+    ZEND_HASH_FOREACH_KEY_VAL(input, index, key, v) {
+        if (key || index >= (zend_ulong) limit || !number(v, &changes->value)) {
+            zend_argument_value_error(row ? 1 : 2, "expected valid %s indices and finite numeric values",
+                                      row ? "row" : "column");
+            return false;
+        }
+        changes->index = (HighsInt) index;
+        changes->row = row;
+        ++changes;
+    } ZEND_HASH_FOREACH_END();
+    return true;
+}
+
+static bool update_model(solver_model *model, override_entry *change, bool restore)
+{
+    linear_model *a = &model->data;
+    HighsInt i = change->index;
+    double value = restore ? change->original : change->value;
+    if (change->row) {
+        if (!restore) change->original = isfinite(a->row_lower[i]) ? a->row_lower[i] : a->row_upper[i];
+        if (isfinite(a->row_lower[i])) a->row_lower[i] = value;
+        if (isfinite(a->row_upper[i])) a->row_upper[i] = value;
+        return !model->handle || Highs_changeRowBounds(model->handle, i, a->row_lower[i], a->row_upper[i]) == kHighsStatusOk;
+    }
+    if (!restore) change->original = a->cost[i];
+    a->cost[i] = value;
+    return !model->handle || Highs_changeColCost(model->handle, i, value) == kHighsStatusOk;
+}
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_model_solve, 0, 0, IS_ARRAY, 0)
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, rhs, IS_ARRAY, 0, "[]")
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, costs, IS_ARRAY, 0, "[]")
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, warmStart, IS_ARRAY, 1, "null")
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, metrics, _IS_BOOL, 0, "false")
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, diagnostics, _IS_BOOL, 0, "false")
+ZEND_END_ARG_INFO()
+
+PHP_METHOD(Highs_Model, solve)
+{
+    HashTable *rhs = NULL, *costs = NULL, *warm = NULL;
+    bool metrics = false, diagnose = false;
+    ZEND_PARSE_PARAMETERS_START(0, 5)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_ARRAY_HT(rhs)
+        Z_PARAM_ARRAY_HT(costs)
+        Z_PARAM_ARRAY_HT_OR_NULL(warm)
+        Z_PARAM_BOOL(metrics)
+        Z_PARAM_BOOL(diagnose)
+    ZEND_PARSE_PARAMETERS_END();
+
+    solver_model *model = get_model(Z_OBJ_P(ZEND_THIS));
+    if (!model->data.cost) {
+        zend_throw_error(NULL, "Model not initialized");
+        RETURN_THROWS();
+    }
+    size_t nr = rhs ? zend_hash_num_elements(rhs) : 0;
+    size_t count = nr + (costs ? zend_hash_num_elements(costs) : 0);
+    override_entry *changes = safe_emalloc(count + 1, sizeof(*changes), 0);
+    if (!read_overrides(changes, rhs, true, model->data.m) ||
+        !read_overrides(changes + nr, costs, false, model->data.n)) {
+        efree(changes);
+        RETURN_THROWS();
+    }
+    size_t applied = 0;
+    if (!load_model(model)) {
+        zend_throw_error(NULL, "HiGHS could not load this model");
+    } else {
+        while (applied < count) {
+            if (!update_model(model, &changes[applied++], false)) {
+                zend_throw_error(NULL, "HiGHS could not update this model");
+                break;
+            }
+        }
+        if (!EG(exception)) solve_model(model, warm, 3, metrics, diagnose, return_value);
+    }
+    if (EG(exception)) discard_solver(model);
+    while (applied) {
+        if (!update_model(model, &changes[--applied], true)) discard_solver(model);
+    }
+    efree(changes);
+}
+
+static const zend_function_entry model_methods[] = {
+    PHP_ME(Highs_Model, __construct, arginfo_model_construct, ZEND_ACC_PUBLIC)
+    PHP_ME(Highs_Model, solve, arginfo_model_solve, ZEND_ACC_PUBLIC)
+    PHP_FE_END
+};
+
+void php_highs_register_model(void)
+{
+    zend_class_entry ce;
+    INIT_NS_CLASS_ENTRY(ce, "Highs", "Model", model_methods);
+    zend_class_entry *registered = zend_register_internal_class(&ce);
+    registered->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NO_DYNAMIC_PROPERTIES | ZEND_ACC_NOT_SERIALIZABLE;
+    registered->create_object = model_create;
+    memcpy(&model_handlers, &std_object_handlers, sizeof(model_handlers));
+    model_handlers.offset = offsetof(model_object, std);
+    model_handlers.free_obj = model_free;
+    model_handlers.clone_obj = NULL;
 }

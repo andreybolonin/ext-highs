@@ -45,3 +45,17 @@ for limit in 0.1 0.3 1; do
     php -n -d extension="$PWD/modules/highs.so" benchmarks/allocation.php 5 "$limit" compare
 done
 ```
+
+## Reusing a model across 40 scenarios
+
+Run `php -n -d extension="$PWD/modules/highs.so" benchmarks/incremental.php`.
+Each model has 800 variables and 40 independent sparse capacity constraints. Each scenario increases one capacity from 80 to 100–139. All other capacities retain their original values. Each strategy constructs its model inside the timed interval. The benchmark alternates execution order, takes the median of five series and checks optimal status and objective agreement within 1e-6 for every scenario.
+
+Local run on Apple M2, PHP 8.6.1 CLI, ext-highs 0.5.0, HiGHS 1.16.1, one solver thread.
+
+| Variables | 40 fresh solves | 40 solves on one model | Speedup |
+|---|---:|---:|---:|
+| Continuous | 23.69 ms | 6.64 ms | 3.57× |
+| Binary | 5008.42 ms | 4993.71 ms | 1.00× |
+
+The binary series showed no material improvement. These synthetic runs measure repeated optimization with a fixed matrix. They do not measure scheduling or application latency.

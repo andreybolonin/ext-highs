@@ -5,6 +5,7 @@
 #include <interfaces/highs_c_api.h>
 
 PHP_FUNCTION(highs_solve);
+void php_highs_register_model(void);
 
 void *php_highs_create(double seconds, double gap);
 void php_highs_destroy(void *h);

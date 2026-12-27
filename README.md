@@ -2,6 +2,30 @@
 
 A PHP 8.4+ extension for linear and mixed-integer optimization using the [HiGHS C API](https://github.com/ERGO-Code/HiGHS/blob/v1.16.1/highs/interfaces/highs_c_api.h). Use `highs_solve()` for production quantities, continuous flows and binary decisions. Use `highs_allocate()` for selecting whole orders against limited stock.
 
+## Incremental optimization with Highs\Model (0.5.0)
+
+Create one model for a family of scenarios with a fixed constraint matrix. See [the complete shift example](examples/shifts.php) and [the benchmark](benchmarks/incremental.php).
+
+~~~php
+$model = new Highs\Model(
+    objective: [5000, 4000],
+    variables: [['type' => 'integer'], ['type' => 'integer']],
+    constraints: [
+        ['coefficients' => [10, 15], 'sense' => '<=', 'rhs' => 1000],
+        ['coefficients' => [2, 1], 'sense' => '<=', 'rhs' => 120],
+    ],
+);
+$base = $model->solve();                              // 120 hours, margin 360000
+$shift = $model->solve(rhs: [1 => 144]);             // 144 hours, margin 402000
+$price = $model->solve(costs: [0 => 5200]);          // 120 hours, new unit margin
+$original = $model->solve();                         // 120 hours, original margins
+~~~
+
+* The constructor accepts the same objective, variables, constraints, sense, timeLimit and mipRelGap as highs_solve(). The first solve loads HiGHS. Later calls update the same native model and can reuse the LP basis.
+* solve(rhs: [], costs: [], warmStart: null, metrics: false, diagnostics: false) returns the same result format as highs_solve(). Use sparse zero-based row indices for rhs and column indices for costs. Each value replaces the original number for that call only. Equality rows update both bounds. Create a new model to change the matrix, variable definitions or row senses.
+* Each solve gets a separate time budget. Supply a complete feasible warm start for the current scenario if desired. MIP search trees are not guaranteed to carry over. Tied optima may return different vectors.
+* A failed solve or infeasibility diagnostics can discard the native handle. The next call reloads the original matrix automatically. The PHP object owns its data and cannot be cloned or serialized. Release it with unset() when done.
+
 ## Production planning with highs_solve() (0.3.0)
 
 Two products share 1,000 kg of steel and 120 machine hours. A unit of A uses 10 kg and two hours, B uses 15 kg and one hour. The objective maximizes contribution margin.

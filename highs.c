@@ -343,6 +343,12 @@ cleanup:
     efree(types);
 }
 
+PHP_MINIT_FUNCTION(highs)
+{
+    php_highs_register_model();
+    return SUCCESS;
+}
+
 PHP_MINFO_FUNCTION(highs)
 {
     php_info_print_table_start();
@@ -358,7 +364,7 @@ static const zend_function_entry highs_functions[] = {
 
 zend_module_entry highs_module_entry = {
     STANDARD_MODULE_HEADER, "highs", highs_functions,
-    NULL, NULL, NULL, NULL, PHP_MINFO(highs), "0.4.0", STANDARD_MODULE_PROPERTIES
+    PHP_MINIT(highs), NULL, NULL, NULL, PHP_MINFO(highs), "0.5.0", STANDARD_MODULE_PROPERTIES
 };
 
 #ifdef COMPILE_DL_HIGHS
