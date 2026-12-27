@@ -1,6 +1,6 @@
 {
     "name": "andreybolonin/ext-highs",
-    "description": "Binary resource allocation for PHP using the HiGHS C API",
+    "description": "Linear and mixed-integer optimization and binary resource allocation for PHP using HiGHS",
     "type": "php-ext",
     "license": "MIT",
     "require": {

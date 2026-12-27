@@ -1,8 +1,68 @@
 # ext-highs
 
-A PHP 8.4+ extension for picking a subset of orders that fits available resources. Each order is either fully funded or skipped. The extension calls the [HiGHS C API](https://github.com/ERGO-Code/HiGHS/blob/v1.16.1/highs/interfaces/highs_c_api.h) to maximize the total value of selected orders.
+A PHP 8.4+ extension for linear and mixed-integer optimization using the [HiGHS C API](https://github.com/ERGO-Code/HiGHS/blob/v1.16.1/highs/interfaces/highs_c_api.h). Use `highs_solve()` for production quantities, continuous flows and binary decisions. Use `highs_allocate()` for selecting whole orders against limited stock.
 
-## Example
+## Production planning with highs_solve() (0.3.0)
+
+Two products share 1,000 kg of steel and 120 machine hours. A unit of A uses 10 kg and two hours, B uses 15 kg and one hour. The objective maximizes contribution margin.
+
+```php
+$plan = highs_solve(
+    objective: [5000, 4000],
+    variables: [['type' => 'integer'], ['type' => 'integer']],
+    constraints: [
+        ['coefficients' => [10, 15], 'sense' => '<=', 'rhs' => 1000],
+        ['coefficients' => [2, 1], 'sense' => '<=', 'rhs' => 120],
+    ],
+    sense: 'max',
+    timeLimit: 1.0,
+    warmStart: [60, 0],
+    mipRelGap: 0.0,
+    metrics: true,
+);
+
+if ($plan['hasSolution']) {
+    [$a, $b] = $plan['values'];
+}
+// Optimum: 40 units of each product, margin 360000.0
+```
+
+### Model contract
+
+* `objective` is a nonempty list of signed unit costs or profits. `variables` lists the corresponding columns in the same order. Each variable requires a `type`. The optional `lower` and `upper` bounds are inclusive. Equal bounds fix a variable.
+* `continuous` and `integer` default to a lower bound of zero and no upper bound. Explicit null removes that bound. Integer bounds must be integral. `binary` defaults to [0, 1] and accepts only zero or one for either bound.
+* `constraints` is a list, possibly empty. Each row has exactly three fields. Use a dense or sparse `coefficients` array with zero-based column indices, a `sense` of `<=`, `>=` or `=`, and a numeric `rhs`. Omitted coefficients are zero. Specify two rows to impose a range.
+* Numeric model entries must be finite PHP integers or floats with absolute value at most 2^53 − 1. Nonzero matrix coefficients must have absolute value strictly between 1e-9 and 1e15. Scale units to avoid large magnitudes. HiGHS uses floating-point arithmetic.
+* The objective `sense` is `max` (default) or `min`. The optional `timeLimit` defaults to one second. A `warmStart` is a complete feasible vector in column order, including zeros. Integer entries must be integral. The default is null. A positive `mipRelGap` up to 1 permits approximate MIP optimality. Zero is the default.
+* Returned values are in column order. Continuous values are floats. Integer and binary values are rounded and returned as PHP integers where representable. The wrapper checks integrality, bounds and rows with absolute tolerance 1e-6 and recomputes the objective.
+* Check `status` and `hasSolution`. An `optimal` solution meets the configured tolerance. A `time_limit` result can include a verified solution. A feasible start is retained if the limit expires without a better solution. For `infeasible`, `unbounded`, `unbounded_or_infeasible` or a timeout without a solution, `hasSolution` is false, `objective` is null and `values` is empty.
+* Enable `metrics: true` to obtain the fields described below. For minimization, `bestBound` is a lower bound. The relative gap uses absolute differences divided by the absolute objective. The MIP fields `nodeCount`, `bestBound` and `mipGap` are null for pure LP models.
+* Invalid arguments raise `ValueError` or `TypeError`. Solver and result-verification failures raise `Error`.
+
+### Mixed model
+
+Make up to three whole batches, pay a fixed setup cost when production runs, and buy the remaining fractional quantity. A sparse row enforces the minimum purchase.
+
+```php
+$plan = highs_solve(
+    objective: [3, 1, 5.5],
+    variables: [
+        ['type' => 'integer', 'upper' => 3],
+        ['type' => 'binary'],
+        ['type' => 'continuous'],
+    ],
+    constraints: [
+        ['coefficients' => [0 => 1, 2 => 1], 'sense' => '=', 'rhs' => 3.5],
+        ['coefficients' => [1, -3], 'sense' => '<=', 'rhs' => 0],
+        ['coefficients' => [2 => 1], 'sense' => '>=', 'rhs' => 0.25],
+    ],
+    sense: 'min',
+    warmStart: [0, 0, 3.5],
+);
+// Optimal values [3, 1, 0.5], cost 12.75
+```
+
+## Selecting complete orders with highs_allocate()
 
 Two smaller orders together deliver 12 points. The larger one delivers 9 and consumes the entire stock.
 
@@ -29,7 +89,7 @@ The solver runs synchronously on one thread. The optional time limit is a positi
 * The extension checks binary decisions and capacities after rounding. Invalid inputs raise `ValueError` or `TypeError`. Solver errors raise `Error`.
 * Deduct existing reservations first. Validate delivery commitments and machine schedules separately before committing a proposed allocation.
 
-## Optional controls in 0.2.0
+### Optional allocation controls since 0.2.0
 
 Existing calls keep the four original result keys. The new parameters follow `timeLimit` and may be passed by name.
 
@@ -70,6 +130,7 @@ phpize
 make -j2
 NO_INTERACTION=1 REPORT_EXIT_STATUS=1 make test TESTS=tests
 php -n -d extension="$PWD/modules/highs.so" examples/allocate.php
+php -n -d extension="$PWD/modules/highs.so" examples/production.php
 ```
 
 ## Benchmarks

@@ -14,5 +14,5 @@ if test "$PHP_HIGHS" != "no"; then
     HIGHS_SHARED_LIBADD="$HIGHS_SHARED_LIBADD -Wl,-z,nodelete"
   ])
   PHP_SUBST([HIGHS_SHARED_LIBADD])
-  PHP_NEW_EXTENSION([highs], [highs.c], [$ext_shared])
+  PHP_NEW_EXTENSION([highs], [highs.c solve.c], [$ext_shared])
 fi

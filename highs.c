@@ -3,7 +3,7 @@
 #endif
 #include "php.h"
 #include "ext/standard/info.h"
-#include <interfaces/highs_c_api.h>
+#include "php_highs.h"
 #include <math.h>
 
 #if PHP_VERSION_ID < 80400
@@ -31,6 +31,76 @@ static bool quantity(zval *v, int64_t *sum)
     }
     *sum += Z_LVAL_P(v);
     return true;
+}
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_highs_solve, 0, 3, IS_ARRAY, 0)
+    ZEND_ARG_TYPE_INFO(0, objective, IS_ARRAY, 0)
+    ZEND_ARG_TYPE_INFO(0, variables, IS_ARRAY, 0)
+    ZEND_ARG_TYPE_INFO(0, constraints, IS_ARRAY, 0)
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, sense, IS_STRING, 0, "\"max\"")
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, timeLimit, IS_DOUBLE, 0, "1.0")
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, warmStart, IS_ARRAY, 1, "null")
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, mipRelGap, IS_DOUBLE, 0, "0.0")
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, metrics, _IS_BOOL, 0, "false")
+ZEND_END_ARG_INFO()
+
+void php_highs_destroy(void *h)
+{
+    if (!h) return;
+    Highs_destroy(h);
+    /* Release the scheduler before PHP unloads the library. */
+#ifdef HAVE_HIGHS_THREAD_SCHEDULER
+    Highs_resetThreadScheduler(1);
+#else
+    Highs_resetGlobalScheduler(1);
+#endif
+}
+
+void *php_highs_create(double seconds, double gap)
+{
+    void *h = Highs_create();
+    if (h && (Highs_setBoolOptionValue(h, "output_flag", 0) ||
+              Highs_setIntOptionValue(h, "threads", 1) ||
+              Highs_setDoubleOptionValue(h, "time_limit", seconds) ||
+              Highs_setDoubleOptionValue(h, "mip_rel_gap", gap) ||
+              Highs_setDoubleOptionValue(h, "mip_abs_gap", 0))) {
+        php_highs_destroy(h);
+        return NULL;
+    }
+    return h;
+}
+
+void php_highs_metrics(zval *result, void *h, HighsInt status, HighsInt sense,
+                       bool mip, bool feasible, double objective, bool fallback)
+{
+    zval info;
+    array_init(&info);
+    add_assoc_double(&info, "runTime", Highs_getRunTime(h));
+    add_assoc_bool(&info, "usedFallback", fallback);
+    int64_t nodes;
+    if (mip && Highs_getInt64InfoValue(h, "mip_node_count", &nodes) == kHighsStatusOk &&
+        nodes >= 0 && nodes <= ZEND_LONG_MAX) {
+        add_assoc_long(&info, "nodeCount", (zend_long) nodes);
+    } else {
+        add_assoc_null(&info, "nodeCount");
+    }
+    double bound = 0;
+    bool valid = mip && (status == kHighsModelStatusOptimal || status == kHighsModelStatusTimeLimit) &&
+                 Highs_getDoubleInfoValue(h, "mip_dual_bound", &bound) == kHighsStatusOk &&
+                 isfinite(bound) && (bound != 0 || status == kHighsModelStatusOptimal) &&
+                 (!feasible || (sense == kHighsObjSenseMaximize ? bound >= objective : bound <= objective));
+    if (valid) {
+        add_assoc_double(&info, "bestBound", bound);
+    } else {
+        add_assoc_null(&info, "bestBound");
+    }
+    double gap = objective != 0 ? fabs(bound - objective) / fabs(objective) : 0;
+    if (feasible && valid && isfinite(gap) && (objective != 0 || bound == 0)) {
+        add_assoc_double(&info, "mipGap", gap);
+    } else {
+        add_assoc_null(&info, "mipGap");
+    }
+    add_assoc_zval(result, "metrics", &info);
 }
 
 PHP_FUNCTION(highs_allocate)
@@ -188,13 +258,9 @@ PHP_FUNCTION(highs_allocate)
         }
     }
 
-    h = Highs_create();
+    h = php_highs_create(seconds, gap);
     HighsInt primal = 0;
-    if (!h || Highs_setBoolOptionValue(h, "output_flag", 0) ||
-        Highs_setIntOptionValue(h, "threads", 1) ||
-        Highs_setDoubleOptionValue(h, "time_limit", seconds) ||
-        Highs_setDoubleOptionValue(h, "mip_rel_gap", gap) ||
-        Highs_setDoubleOptionValue(h, "mip_abs_gap", 0) ||
+    if (!h ||
         Highs_passMip(h, n, m, k, kHighsMatrixFormatRowwise, kHighsObjSenseMaximize,
             0, cost, lower, upper, zero, limits, start, index, coef, types) ||
         (seed && Highs_setSolution(h, seed, NULL, NULL, NULL) != kHighsStatusOk) ||
@@ -258,43 +324,11 @@ PHP_FUNCTION(highs_allocate)
     }
     add_assoc_zval(return_value, "selected", &selected);
     if (metrics) {
-        zval info;
-        array_init(&info);
-        add_assoc_double(&info, "runTime", Highs_getRunTime(h));
-        add_assoc_bool(&info, "usedFallback", fallback);
-        int64_t nodes;
-        if (Highs_getInt64InfoValue(h, "mip_node_count", &nodes) == kHighsStatusOk &&
-            nodes >= 0 && nodes <= ZEND_LONG_MAX) {
-            add_assoc_long(&info, "nodeCount", (zend_long) nodes);
-        } else {
-            add_assoc_null(&info, "nodeCount");
-        }
-        double bound;
-        bool valid = Highs_getDoubleInfoValue(h, "mip_dual_bound", &bound) == kHighsStatusOk &&
-                     isfinite(bound) && bound >= objective && (bound > 0 || status == kHighsModelStatusOptimal);
-        if (valid) {
-            add_assoc_double(&info, "bestBound", bound);
-        } else {
-            add_assoc_null(&info, "bestBound");
-        }
-        if (feasible && valid && (objective > 0 || bound == 0)) {
-            add_assoc_double(&info, "mipGap", objective > 0 ? (bound - objective) / objective : 0);
-        } else {
-            add_assoc_null(&info, "mipGap");
-        }
-        add_assoc_zval(return_value, "metrics", &info);
+        php_highs_metrics(return_value, h, status, kHighsObjSenseMaximize, true, feasible, objective, fallback);
     }
 
 cleanup:
-    if (h) {
-        Highs_destroy(h);
-        /* The thread scheduler outlives the model. Release it before PHP unloads the library. */
-#ifdef HAVE_HIGHS_THREAD_SCHEDULER
-        Highs_resetThreadScheduler(1);
-#else
-        Highs_resetGlobalScheduler(1);
-#endif
-    }
+    php_highs_destroy(h);
     if (seed) efree(seed);
     efree(cost);
     efree(lower);
@@ -317,12 +351,13 @@ PHP_MINFO_FUNCTION(highs)
 
 static const zend_function_entry highs_functions[] = {
     PHP_FE(highs_allocate, arginfo_highs_allocate)
+    PHP_FE(highs_solve, arginfo_highs_solve)
     PHP_FE_END
 };
 
 zend_module_entry highs_module_entry = {
     STANDARD_MODULE_HEADER, "highs", highs_functions,
-    NULL, NULL, NULL, NULL, PHP_MINFO(highs), "0.2.0", STANDARD_MODULE_PROPERTIES
+    NULL, NULL, NULL, NULL, PHP_MINFO(highs), "0.3.0", STANDARD_MODULE_PROPERTIES
 };
 
 #ifdef COMPILE_DL_HIGHS

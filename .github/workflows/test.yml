@@ -36,3 +36,4 @@ jobs:
           readelf -d modules/highs.so | grep NODELETE
           NO_INTERACTION=1 REPORT_EXIT_STATUS=1 make test TESTS="--show-diff tests"
           php -n -d extension="$PWD/modules/highs.so" examples/allocate.php
+          php -n -d extension="$PWD/modules/highs.so" examples/production.php
