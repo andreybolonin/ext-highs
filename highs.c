@@ -42,6 +42,7 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_highs_solve, 0, 3, IS_ARRAY, 0)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, warmStart, IS_ARRAY, 1, "null")
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, mipRelGap, IS_DOUBLE, 0, "0.0")
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, metrics, _IS_BOOL, 0, "false")
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, diagnostics, _IS_BOOL, 0, "false")
 ZEND_END_ARG_INFO()
 
 void php_highs_destroy(void *h)
@@ -357,7 +358,7 @@ static const zend_function_entry highs_functions[] = {
 
 zend_module_entry highs_module_entry = {
     STANDARD_MODULE_HEADER, "highs", highs_functions,
-    NULL, NULL, NULL, NULL, PHP_MINFO(highs), "0.3.0", STANDARD_MODULE_PROPERTIES
+    NULL, NULL, NULL, NULL, PHP_MINFO(highs), "0.4.0", STANDARD_MODULE_PROPERTIES
 };
 
 #ifdef COMPILE_DL_HIGHS

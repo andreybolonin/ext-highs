@@ -134,10 +134,21 @@ invalid:
     return false;
 }
 
+#define MODEL_TOLERANCE 1e-6
+
+static long double row_activity(const linear_model *a, const double *x, HighsInt i)
+{
+    long double total = 0;
+    for (HighsInt k = a->start[i]; k < a->start[i + 1]; ++k) {
+        total += (long double) a->coef[k] * x[a->index[k]];
+    }
+    return total;
+}
+
 /* Recheck the actual vector returned to PHP after integer normalization. */
 static bool verify(const linear_model *a, double *x, double *objective, bool seed)
 {
-    const double tolerance = 1e-6;
+    const double tolerance = MODEL_TOLERANCE;
     long double score = 0;
     for (HighsInt i = 0; i < a->n; ++i) {
         if (!isfinite(x[i])) return false;
@@ -151,10 +162,7 @@ static bool verify(const linear_model *a, double *x, double *objective, bool see
         score += (long double) x[i] * a->cost[i];
     }
     for (HighsInt i = 0; i < a->m; ++i) {
-        long double total = 0;
-        for (HighsInt k = a->start[i]; k < a->start[i + 1]; ++k) {
-            total += (long double) a->coef[k] * x[a->index[k]];
-        }
+        long double total = row_activity(a, x, i);
         if (!isfinite(total) || total < a->row_lower[i] - tolerance ||
             total > a->row_upper[i] + tolerance) return false;
     }
@@ -162,13 +170,127 @@ static bool verify(const linear_model *a, double *x, double *objective, bool see
     return isfinite(*objective);
 }
 
+#ifdef HAVE_HIGHS_IIS
+/* The IIS API requires a proven infeasible LP. An integer-only conflict
+ * may have a feasible relaxation. Reuse the handle after recording metrics. */
+static const char *check_relaxation(void *h, const linear_model *a)
+{
+    double *zero = ecalloc(a->n, sizeof(double));
+    HighsInt rc = Highs_passLp(h, a->n, a->m, a->nnz, kHighsMatrixFormatRowwise,
+                               kHighsObjSenseMinimize, 0, zero, a->lower, a->upper,
+                               a->row_lower, a->row_upper, a->start, a->index, a->coef);
+    efree(zero);
+    if (rc != kHighsStatusOk || Highs_run(h) == kHighsStatusError) return "unavailable";
+    HighsInt status = Highs_getModelStatus(h);
+    if (status == kHighsModelStatusOptimal) return "relaxation_feasible";
+    return status == kHighsModelStatusInfeasible ? NULL : "unavailable";
+}
+
+static void conflict_bounds(zval *result, const char *key, HighsInt count,
+                            const HighsInt *indices, const HighsInt *bounds)
+{
+    zval list;
+    array_init(&list);
+    for (HighsInt i = 0; i < count; ++i) {
+        const char *side;
+        if (bounds[i] == kHighsIisBoundLower) side = "lower";
+        else if (bounds[i] == kHighsIisBoundUpper) side = "upper";
+        else if (bounds[i] == kHighsIisBoundBoxed) side = "both";
+        else continue; /* A free column participates without contributing a bound. */
+        add_index_string(&list, indices[i], side);
+    }
+    add_assoc_zval(result, key, &list);
+}
+#endif
+
+static void conflict(zval *info, void *h, const linear_model *a)
+{
+    zval report;
+    array_init(&report);
+    add_assoc_string(&report, "scope", a->mip ? "lp_relaxation" : "lp");
+    const char *state = "unsupported";
+#ifdef HAVE_HIGHS_IIS
+    if (a->mip) {
+        state = check_relaxation(h, a);
+        if (state) goto done;
+    }
+    HighsInt n = 0, m = 0;
+    HighsInt *cols = safe_emalloc(a->n, 3 * sizeof(HighsInt), 0);
+    HighsInt *rows = safe_emalloc(a->m + 1, 3 * sizeof(HighsInt), 0);
+    state = "unavailable";
+    if (Highs_setIntOptionValue(h, "iis_strategy", kHighsIisStrategyFromLpRowPriority) == kHighsStatusOk &&
+        Highs_getIis(h, &n, &m, cols, rows, cols + a->n, rows + a->m,
+                     cols + 2 * (size_t) a->n, rows + 2 * (size_t) a->m) == kHighsStatusOk) {
+        state = "not_found";
+        if (m > 0 && m <= a->m && n >= 0 && n <= a->n) {
+            state = "found";
+            conflict_bounds(&report, "rows", m, rows, rows + a->m);
+            conflict_bounds(&report, "variables", n, cols, cols + a->n);
+        }
+    }
+    efree(rows);
+    efree(cols);
+done:
+#endif
+    add_assoc_string(&report, "status", state);
+    add_assoc_zval(info, "conflict", &report);
+}
+
+static void diagnostics(zval *result, void *h, const linear_model *a, HighsInt status,
+                        const double *x, bool fallback)
+{
+    zval info, rows;
+    array_init(&info);
+    array_init(&rows);
+    double *costs = NULL, *prices = NULL;
+    HighsInt dual;
+    bool valid = x && !fallback && !a->mip && status == kHighsModelStatusOptimal &&
+        Highs_getIntInfoValue(h, "dual_solution_status", &dual) == kHighsStatusOk &&
+        dual == kHighsSolutionStatusFeasible;
+    if (valid) {
+        costs = safe_emalloc(a->n, sizeof(double), 0);
+        prices = safe_emalloc(a->m + 1, sizeof(double), 0);
+        valid = Highs_getSolution(h, NULL, costs, NULL, prices) == kHighsStatusOk;
+        for (HighsInt i = 0; valid && i < a->n; ++i) valid = isfinite(costs[i]);
+        for (HighsInt i = 0; valid && i < a->m; ++i) valid = isfinite(prices[i]);
+    }
+    for (HighsInt i = 0; x && i < a->m; ++i) {
+        long double activity = row_activity(a, x, i);
+        long double slack = isfinite(a->row_upper[i]) ? a->row_upper[i] - activity
+                                                     : activity - a->row_lower[i];
+        if (a->row_upper[i] == a->row_lower[i]) slack = 0;
+        zval row;
+        array_init(&row);
+        add_assoc_double(&row, "activity", (double) activity);
+        add_assoc_double(&row, "slack", (double) fmaxl(0, slack));
+        add_assoc_bool(&row, "binding", slack <= MODEL_TOLERANCE);
+        if (valid) add_assoc_double(&row, "shadowPrice", prices[i]);
+        else add_assoc_null(&row, "shadowPrice");
+        add_next_index_zval(&rows, &row);
+    }
+    add_assoc_zval(&info, "rows", &rows);
+    if (valid) {
+        zval reduced;
+        array_init_size(&reduced, a->n);
+        for (HighsInt i = 0; i < a->n; ++i) add_next_index_double(&reduced, costs[i]);
+        add_assoc_zval(&info, "reducedCosts", &reduced);
+    } else {
+        add_assoc_null(&info, "reducedCosts");
+    }
+    if (costs) efree(costs);
+    if (prices) efree(prices);
+    if (status == kHighsModelStatusInfeasible) conflict(&info, h, a);
+    else add_assoc_null(&info, "conflict");
+    add_assoc_zval(result, "diagnostics", &info);
+}
+
 PHP_FUNCTION(highs_solve)
 {
     HashTable *objective, *variables, *constraints, *warm = NULL;
     zend_string *direction = NULL;
     double seconds = 1.0, gap = 0;
-    bool metrics = false;
-    ZEND_PARSE_PARAMETERS_START(3, 8)
+    bool metrics = false, diagnose = false;
+    ZEND_PARSE_PARAMETERS_START(3, 9)
         Z_PARAM_ARRAY_HT(objective)
         Z_PARAM_ARRAY_HT(variables)
         Z_PARAM_ARRAY_HT(constraints)
@@ -178,6 +300,7 @@ PHP_FUNCTION(highs_solve)
         Z_PARAM_ARRAY_HT_OR_NULL(warm)
         Z_PARAM_DOUBLE(gap)
         Z_PARAM_BOOL(metrics)
+        Z_PARAM_BOOL(diagnose)
     ZEND_PARSE_PARAMETERS_END();
 
     uint32_t n = zend_hash_num_elements(objective), m = zend_hash_num_elements(constraints);
@@ -301,6 +424,7 @@ PHP_FUNCTION(highs_solve)
     }
     add_assoc_zval(return_value, "values", &values);
     if (metrics) php_highs_metrics(return_value, h, status, sense, a.mip, feasible, score, fallback);
+    if (diagnose) diagnostics(return_value, h, &a, status, feasible ? x : NULL, fallback);
     goto cleanup;
 
 error:

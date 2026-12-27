@@ -62,6 +62,32 @@ $plan = highs_solve(
 // Optimal values [3, 1, 0.5], cost 12.75
 ```
 
+## Optional diagnostics (0.4.0)
+
+Pass `diagnostics: true` as the last option of `highs_solve()`. It works independently of `metrics`. Omitting it preserves the original response. The separate `highs_allocate()` API is unchanged.
+
+```php
+$result = highs_solve(
+    objective: [3, 1],
+    variables: [['type' => 'continuous'], ['type' => 'continuous']],
+    constraints: [
+        ['coefficients' => [1, 1], 'sense' => '<=', 'rhs' => 4],
+        ['coefficients' => [1], 'sense' => '>=', 'rhs' => 1],
+    ],
+    diagnostics: true,
+);
+$info = $result['diagnostics'];
+// x = [4, 0]. The first resource is fully used. The minimum is exceeded by 3.
+// $info['rows'][0] = ['activity' => 4.0, 'slack' => 0.0, 'binding' => true, 'shadowPrice' => 3.0]
+// $info['reducedCosts'] = [0.0, -2.0]
+```
+
+* `rows` preserves constraint order. It is empty without a feasible solution. Activity is the dot product evaluated on the returned vector, including rounded integers and restored warm starts. Slack is RHS minus activity for `<=`, activity minus RHS for `>=`, and zero for equality. Tiny violations within tolerance are clamped to zero. A row is binding at slack up to 1e-6. A tight row can still have zero marginal value.
+* `shadowPrice` is the row dual in the original objective direction, a local marginal value for increasing the RHS. `reducedCosts` lists column duals in variable order. Both require an optimal continuous LP with a valid dual solution. Otherwise these fields are null. For discrete decisions, change capacity and solve again to measure the effect.
+* `conflict` is null unless the original status is `infeasible`. With HiGHS 1.16.1 or later the extension requests one irreducible infeasible subsystem (IIS). This extra analysis may extend wall time beyond the initial solve budget. Solver metrics describe the original run.
+* A conflict with status `found` has `rows` and `variables` maps keyed by original zero-based indices. Each entry identifies a bound (`lower`, `upper`, or `both`). For example, a variable capped at 2 and a row requiring at least 4 conflict on the variable upper bound and the row lower bound. Other conflicts may also exist.
+* Scope is `lp` or `lp_relaxation`. For MIP the extension first checks feasibility without integrality. Status `relaxation_feasible` means the relaxed problem has a solution (for example 2x = 3 with integer x). No conflicting linear bounds are reported in that case. Other diagnostics statuses are `not_found` (empty IIS), `unavailable` (analysis did not complete), and `unsupported` (built against an older HiGHS). These statuses preserve the original infeasibility result.
+
 ## Selecting complete orders with highs_allocate()
 
 Two smaller orders together deliver 12 points. The larger one delivers 9 and consumes the entire stock.

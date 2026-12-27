@@ -6,6 +6,9 @@ if test "$PHP_HIGHS" != "no"; then
   AS_IF([$PKG_CONFIG --atleast-version=1.16.0 highs], [
     AC_DEFINE([HAVE_HIGHS_THREAD_SCHEDULER], [1], [HiGHS has the thread scheduler API])
   ])
+  AS_IF([$PKG_CONFIG --atleast-version=1.16.1 highs], [
+    AC_DEFINE([HAVE_HIGHS_IIS], [1], [HiGHS provides the IIS C API])
+  ])
   PHP_EVAL_INCLINE([$HIGHS_CFLAGS])
   PHP_EVAL_LIBLINE([$HIGHS_LIBS], [HIGHS_SHARED_LIBADD])
   dnl Linux can run C++ thread-local destructors after PHP dlcloses its modules.
