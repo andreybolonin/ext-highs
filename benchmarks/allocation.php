@@ -42,8 +42,10 @@ function greedy(array $rows, array $caps, array $values): array
     return $selected;
 }
 
+$compare = ($argv[3] ?? '') === 'compare';
+$methods = $compare ? ['greedy', 'highs', 'warm'] : ['greedy', 'highs'];
 echo "orders,stock_pct,seed,method,kits,secondary_score,ms,php_peak_bytes,status\n";
-foreach ([100, 1000, 10000] as $n) {
+foreach ($compare ? [10000] : [100, 1000, 10000] as $n) {
     foreach ([20, 40, 70] as $pct) {
         for ($seed = 0; $seed < (int) ($argv[1] ?? 5); ++$seed) {
             $rng = new Random\Randomizer(new Random\Engine\Mt19937(82731 + $seed));
@@ -57,19 +59,31 @@ foreach ([100, 1000, 10000] as $n) {
             $caps = array_map(fn ($r) => intdiv(array_sum($r) * $pct, 100), $rows);
             $base = 1 + array_sum($weights);
             $values = array_map(fn ($w) => $base + $w, $weights);
-            foreach (['greedy', 'highs'] as $method) {
+            foreach ($methods as $method) {
                 memory_reset_peak_usage();
                 $start = hrtime(true);
-                $result = 'highs' === $method
-                    ? highs_allocate($values, $rows, $caps, (float) ($argv[2] ?? 1.0))
-                    : ['selected' => greedy($rows, $caps, $values), 'hasSolution' => true, 'status' => 'heuristic'];
+                $limit = (float) ($argv[2] ?? 1.0);
+                $result = match ($method) {
+                    'greedy' => ['selected' => greedy($rows, $caps, $values), 'hasSolution' => true, 'status' => 'heuristic'],
+                    'highs' => highs_allocate($values, $rows, $caps, $limit),
+                    'warm' => highs_allocate($values, $rows, $caps, $limit, warmStart: $initial, metrics: true),
+                };
                 $ms = (hrtime(true) - $start) / 1e6;
                 $peak = memory_get_peak_usage();
                 $score = checkSelection($result['selected'], $rows, $caps, $values);
-                if ('highs' === $method && $score !== (int) $result['objective']) {
+                if ('greedy' === $method) {
+                    $initial = $result['selected'];
+                    $initialScore = $score;
+                } elseif ('warm' === $method && (!$result['hasSolution'] || $score < $initialScore)) {
+                    throw new LogicException('Lost initial solution');
+                }
+                if ('greedy' !== $method && $score !== (int) $result['objective']) {
                     throw new LogicException('Objective mismatch');
                 }
                 $status = $result['hasSolution'] ? $result['status'] : 'no_solution';
+                if ($result['metrics']['usedFallback'] ?? false) {
+                    $status .= '_fallback';
+                }
                 printf("%d,%d,%d,%s,%d,%d,%.3f,%d,%s\n", $n, $pct, $seed, $method,
                     count($result['selected']), $score % $base, $ms, $peak, $status);
                 fflush(STDOUT);

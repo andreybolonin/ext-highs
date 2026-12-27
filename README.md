@@ -29,6 +29,28 @@ The solver runs synchronously on one thread. The optional time limit is a positi
 * The extension checks binary decisions and capacities after rounding. Invalid inputs raise `ValueError` or `TypeError`. Solver errors raise `Error`.
 * Deduct existing reservations first. Validate delivery commitments and machine schedules separately before committing a proposed allocation.
 
+## Optional controls in 0.2.0
+
+Existing calls keep the four original result keys. The new parameters follow `timeLimit` and may be passed by name.
+
+```php
+$result = highs_allocate(
+    values: [9, 6, 6, 20],
+    rows: [[6, 3, 3, 1], [4, 2, 2, 1]],
+    capacities: [6, 4],
+    timeLimit: 0.3,
+    warmStart: [1],
+    fixed: [1 => 1, 3 => 0],
+    mipRelGap: 0.01,
+    metrics: true,
+);
+```
+
+* `warmStart` defaults to null. Pass a list of distinct selected indices from a feasible allocation. All omitted orders start unselected. An empty list supplies the all-zero solution. The solver can change these decisions. The returned objective is at least the supplied value even if the solver reaches its time limit during presolve.
+* `fixed` defaults to an empty map. Map order indices to integer 1 (required) or 0 (excluded). Required orders consume capacity. Include them in the warm start and supply capacity before their consumption. Deduct unrelated reservations only once. If required orders exceed capacity, the start violates a fixed decision or the start exceeds capacity, the call raises `ValueError` before solving.
+* `mipRelGap` defaults to 0.0. Use a finite fraction in [0, 1]. At 0.01 HiGHS may report `optimal` within 1% of the objective bound. This applies to the combined score, so keep zero when a strict lexicographic priority matters.
+* `metrics` defaults to false. Enable it to add a nested `metrics` array. `runTime` is HiGHS time in seconds. `nodeCount` counts MIP search nodes. `bestBound` is an upper bound on the maximization objective. `mipGap` is the relative difference between this bound and the returned objective (zero when both are zero). Missing bounds, unavailable counts and undefined gaps are null. `usedFallback` indicates that the wrapper had to restore the validated start. HiGHS can also return the original start itself, so compare scores to detect improvement.
+
 ## Installation
 
 Install PHP development tools, pkg-config and a shared HiGHS library with its headers and highs.pc. The build checks for HiGHS 1.10 or later. Tests use 1.16.1. On macOS run `brew install highs pkgconf`. For a custom prefix, add its lib/pkgconfig directory to PKG_CONFIG_PATH. Check with `pkg-config --modversion highs`.

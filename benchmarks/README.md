@@ -27,3 +27,21 @@ php -n -d extension="$PWD/modules/highs.so" benchmarks/allocation.php 5 1
 ```
 
 Raw CSV files for [1 second](1s.csv), [300 ms](300ms.csv) and [100 ms](100ms.csv).
+
+## Warm start comparison in 0.2.0
+
+The comparison uses 10,000 orders, five seeds and the same three stock levels on PHP 8.6.1 and HiGHS 1.16.1 (Apple Silicon). Each case runs greedy, a cold solve with the original API, and a solve seeded with the greedy selection. Both solves use the default zero relative gap. The warm time excludes the initial greedy pass (median about 1.6 ms). Each column counts 15 cases per budget.
+
+| Budget and raw results | Cold feasible | Warm feasible | Cold more kits than greedy | Warm more kits than greedy | Cold / warm median ms |
+|---|---:|---:|---:|---:|---:|
+| [100 ms](warm-100.csv) | 0 | 15 | 0 | 0 | 105.7 / 106.8 |
+| [300 ms](warm-300.csv) | 0 | 15 | 0 | 0 | 310.8 / 312.8 |
+| [1 s](warm-1000.csv) | 15 | 15 | 15 | 15 | 1006.1 / 1008.0 |
+
+The short runs preserved the initial kit counts. At one second both methods produced the same average counts at each stock level. This workload shows a benefit in solution availability only. A status ending in `_fallback` means the wrapper returned the verified initial solution. Timings and outcomes can vary with hardware and system load.
+
+```sh
+for limit in 0.1 0.3 1; do
+    php -n -d extension="$PWD/modules/highs.so" benchmarks/allocation.php 5 "$limit" compare
+done
+```

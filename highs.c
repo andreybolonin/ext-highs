@@ -15,6 +15,10 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_highs_allocate, 0, 3, IS_ARRAY, 
     ZEND_ARG_TYPE_INFO(0, rows, IS_ARRAY, 0)
     ZEND_ARG_TYPE_INFO(0, capacities, IS_ARRAY, 0)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, timeLimit, IS_DOUBLE, 0, "1.0")
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, warmStart, IS_ARRAY, 1, "null")
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, fixed, IS_ARRAY, 0, "[]")
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, mipRelGap, IS_DOUBLE, 0, "0.0")
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, metrics, _IS_BOOL, 0, "false")
 ZEND_END_ARG_INFO()
 
 /* Keep each row and the objective exactly representable in a double. */
@@ -32,13 +36,19 @@ static bool quantity(zval *v, int64_t *sum)
 PHP_FUNCTION(highs_allocate)
 {
     HashTable *values, *rows, *caps;
-    double seconds = 1.0;
-    ZEND_PARSE_PARAMETERS_START(3, 4)
+    HashTable *warm = NULL, *fixed = NULL;
+    double seconds = 1.0, gap = 0.0;
+    bool metrics = false;
+    ZEND_PARSE_PARAMETERS_START(3, 8)
         Z_PARAM_ARRAY_HT(values)
         Z_PARAM_ARRAY_HT(rows)
         Z_PARAM_ARRAY_HT(caps)
         Z_PARAM_OPTIONAL
         Z_PARAM_DOUBLE(seconds)
+        Z_PARAM_ARRAY_HT_OR_NULL(warm)
+        Z_PARAM_ARRAY_HT(fixed)
+        Z_PARAM_DOUBLE(gap)
+        Z_PARAM_BOOL(metrics)
     ZEND_PARSE_PARAMETERS_END();
 
     uint32_t n = zend_hash_num_elements(values), m = zend_hash_num_elements(rows);
@@ -49,6 +59,15 @@ PHP_FUNCTION(highs_allocate)
     }
     if (!isfinite(seconds) || seconds <= 0) {
         zend_argument_value_error(4, "must be finite and positive");
+        RETURN_THROWS();
+    }
+
+    if (warm && !zend_array_is_list(warm)) {
+        zend_argument_value_error(5, "must be a list of selected order indices");
+        RETURN_THROWS();
+    }
+    if (!isfinite(gap) || gap < 0 || gap > 1) {
+        zend_argument_value_error(7, "must be a finite fraction between 0 and 1");
         RETURN_THROWS();
     }
 
@@ -125,15 +144,60 @@ PHP_FUNCTION(highs_allocate)
     } ZEND_HASH_FOREACH_END();
     start[m] = k;
 
-    void *h = Highs_create();
+    void *h = NULL;
+    double *seed = warm ? ecalloc(n, sizeof(double)) : NULL;
+    double seed_value = 0;
+    if (warm) {
+        ZEND_HASH_FOREACH_VAL(warm, v) {
+            ZVAL_DEREF(v);
+            if (Z_TYPE_P(v) != IS_LONG || (zend_ulong) Z_LVAL_P(v) >= n || seed[Z_LVAL_P(v)]) {
+                zend_argument_value_error(5, "must contain distinct valid order indices");
+                goto cleanup;
+            }
+            seed[Z_LVAL_P(v)] = 1;
+            seed_value += cost[Z_LVAL_P(v)];
+        } ZEND_HASH_FOREACH_END();
+    }
+    if (fixed) {
+        ZEND_HASH_FOREACH_KEY_VAL(fixed, col, key, v) {
+            ZVAL_DEREF(v);
+            if (key || col >= n || Z_TYPE_P(v) != IS_LONG || (Z_LVAL_P(v) != 0 && Z_LVAL_P(v) != 1)) {
+                zend_argument_value_error(6, "must map valid order indices to integer 0 or 1");
+                goto cleanup;
+            }
+            lower[col] = upper[col] = (double) Z_LVAL_P(v);
+            if (seed && seed[col] != lower[col]) {
+                zend_argument_value_error(5, "must respect every fixed decision");
+                goto cleanup;
+            }
+        } ZEND_HASH_FOREACH_END();
+    }
+    /* A complete start includes all forced orders. Otherwise the lower bounds
+       alone must fit, since all resource coefficients are non-negative. */
+    if (seed || fixed) {
+        const double *initial = seed ? seed : lower;
+        for (i = 0; i < m; ++i) {
+            double used = 0;
+            for (k = start[i]; k < start[i + 1]; ++k) {
+                if (initial[index[k]]) used += coef[k];
+            }
+            if (used > limits[i]) {
+                zend_argument_value_error(seed ? 5 : 6, "exceeds capacity of resource %d", (int) i);
+                goto cleanup;
+            }
+        }
+    }
+
+    h = Highs_create();
     HighsInt primal = 0;
     if (!h || Highs_setBoolOptionValue(h, "output_flag", 0) ||
         Highs_setIntOptionValue(h, "threads", 1) ||
         Highs_setDoubleOptionValue(h, "time_limit", seconds) ||
-        Highs_setDoubleOptionValue(h, "mip_rel_gap", 0) ||
+        Highs_setDoubleOptionValue(h, "mip_rel_gap", gap) ||
         Highs_setDoubleOptionValue(h, "mip_abs_gap", 0) ||
         Highs_passMip(h, n, m, k, kHighsMatrixFormatRowwise, kHighsObjSenseMaximize,
             0, cost, lower, upper, zero, limits, start, index, coef, types) ||
+        (seed && Highs_setSolution(h, seed, NULL, NULL, NULL) != kHighsStatusOk) ||
         Highs_run(h) == kHighsStatusError) {
         zend_throw_error(NULL, "HiGHS could not solve this model");
         goto cleanup;
@@ -156,6 +220,10 @@ PHP_FUNCTION(highs_allocate)
             zend_throw_error(NULL, "Expected a binary solution");
             goto cleanup;
         }
+        if (feasible && lower[i] == upper[i] && (solution[i] > 0.5) != (lower[i] == 1)) {
+            zend_throw_error(NULL, "Solution violates a fixed decision");
+            goto cleanup;
+        }
         if (solution[i] > 0.5) objective += cost[i];
     }
     for (i = 0; i < m; ++i) {
@@ -168,6 +236,17 @@ PHP_FUNCTION(highs_allocate)
             goto cleanup;
         }
     }
+    /* Preserve a verified start even if the time budget expired in presolve. */
+    bool fallback = seed && (!feasible || objective < seed_value);
+    if (fallback) {
+        if (status == kHighsModelStatusOptimal && gap == 0) {
+            zend_throw_error(NULL, "Optimal result worse than supplied start");
+            goto cleanup;
+        }
+        memcpy(solution, seed, n * sizeof(double));
+        objective = seed_value;
+        feasible = true;
+    }
     array_init(return_value);
     add_assoc_string(return_value, "status", status == kHighsModelStatusOptimal ? "optimal" : "time_limit");
     add_assoc_bool(return_value, "hasSolution", feasible);
@@ -178,6 +257,33 @@ PHP_FUNCTION(highs_allocate)
         if (solution[i] > 0.5) add_next_index_long(&selected, i);
     }
     add_assoc_zval(return_value, "selected", &selected);
+    if (metrics) {
+        zval info;
+        array_init(&info);
+        add_assoc_double(&info, "runTime", Highs_getRunTime(h));
+        add_assoc_bool(&info, "usedFallback", fallback);
+        int64_t nodes;
+        if (Highs_getInt64InfoValue(h, "mip_node_count", &nodes) == kHighsStatusOk &&
+            nodes >= 0 && nodes <= ZEND_LONG_MAX) {
+            add_assoc_long(&info, "nodeCount", (zend_long) nodes);
+        } else {
+            add_assoc_null(&info, "nodeCount");
+        }
+        double bound;
+        bool valid = Highs_getDoubleInfoValue(h, "mip_dual_bound", &bound) == kHighsStatusOk &&
+                     isfinite(bound) && bound >= objective && (bound > 0 || status == kHighsModelStatusOptimal);
+        if (valid) {
+            add_assoc_double(&info, "bestBound", bound);
+        } else {
+            add_assoc_null(&info, "bestBound");
+        }
+        if (feasible && valid && (objective > 0 || bound == 0)) {
+            add_assoc_double(&info, "mipGap", objective > 0 ? (bound - objective) / objective : 0);
+        } else {
+            add_assoc_null(&info, "mipGap");
+        }
+        add_assoc_zval(return_value, "metrics", &info);
+    }
 
 cleanup:
     if (h) {
@@ -189,6 +295,7 @@ cleanup:
         Highs_resetGlobalScheduler(1);
 #endif
     }
+    if (seed) efree(seed);
     efree(cost);
     efree(lower);
     efree(upper);
@@ -215,7 +322,7 @@ static const zend_function_entry highs_functions[] = {
 
 zend_module_entry highs_module_entry = {
     STANDARD_MODULE_HEADER, "highs", highs_functions,
-    NULL, NULL, NULL, NULL, PHP_MINFO(highs), "0.1.0", STANDARD_MODULE_PROPERTIES
+    NULL, NULL, NULL, NULL, PHP_MINFO(highs), "0.2.0", STANDARD_MODULE_PROPERTIES
 };
 
 #ifdef COMPILE_DL_HIGHS
